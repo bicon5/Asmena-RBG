@@ -26,10 +26,11 @@ import sqlite3
 import time
 
 DB_PATH = os.environ.get("ASMENA_DB", "asmena.db")
-MODES = {"duel": {"min": 2, "max": 2}, "coop": {"min": 1, "max": 4}, "tvt": {"min": 2, "max": 6}}
-QUEUE_MIN = {"duel": 2, "coop": 2, "tvt": 2}   # минимум игроков при поиске
+MODES = {"duel": {"min": 2, "max": 2}, "coop": {"min": 1, "max": 4}, "tvt": {"min": 2, "max": 6}, "raid": {"min": 1, "max": 6}}
+QUEUE_MIN = {"duel": 2, "coop": 2, "tvt": 2, "raid": 2}   # минимум игроков при поиске
 QUEUE_WAIT = 8.0                                # сек. ожидания, после которого запускаем неполную комнату
 SQUAD_MAX = 6
+CATEGORIES = ("gold", "wins", "kills", "bossWins", "raidWins", "bestStreak", "pvpWins", "titles", "magic")
 
 
 def clean_name(s):
@@ -42,12 +43,23 @@ class Store:
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.executescript(
             """
+            CREATE TABLE IF NOT EXISTS scores(uid TEXT PRIMARY KEY, data TEXT);
             CREATE TABLE IF NOT EXISTS users(uid TEXT PRIMARY KEY, token TEXT, name TEXT, created REAL);
             CREATE TABLE IF NOT EXISTS friends(a TEXT, b TEXT, PRIMARY KEY(a,b));
             CREATE TABLE IF NOT EXISTS requests(frm TEXT, too TEXT, PRIMARY KEY(frm,too));
             """
         )
         self.db.commit()
+
+    def set_score(self, uid, data):
+        self.db.execute("INSERT OR REPLACE INTO scores VALUES(?,?)", (uid, json.dumps(data)))
+        self.db.commit()
+
+    def top(self, cat):
+        rows = self.db.execute("SELECT s.uid,u.name,s.data FROM scores s JOIN users u ON u.uid=s.uid")
+        out = [{"uid": uid, "name": name, "v": json.loads(data).get(cat, 0)} for uid, name, data in rows]
+        out.sort(key=lambda x: -x["v"])
+        return out
 
     def new_user(self, name):
         while True:
@@ -123,7 +135,7 @@ class Hub:
     HANDLERS = {
         "find", "freq", "facc", "fdec", "frem", "name", "ping",
         "sq_inv", "sq_join", "sq_decline", "sq_leave", "sq_kick", "sq_start",
-        "queue", "unqueue", "mleave", "rl",
+        "queue", "unqueue", "mleave", "rl", "stats", "top",
     }
 
     def __init__(self, store):
@@ -237,6 +249,25 @@ class Hub:
         await self.leave_match(uid)
         if notify:
             await self.presence(uid, False)
+
+    # ---------- рейтинг ----------
+    async def h_stats(self, c, m):
+        s = m.get("s")
+        if not isinstance(s, dict):
+            return
+        data = {}
+        for k in CATEGORIES:
+            x = s.get(k)
+            data[k] = max(0, min(x, 10**9)) if type(x) is int else 0
+        self.store.set_score(c.uid, data)
+
+    async def h_top(self, c, m):
+        cat = m.get("cat")
+        if cat not in CATEGORIES:
+            return
+        rows = self.store.top(cat)
+        me = next((i + 1 for i, r in enumerate(rows) if r["uid"] == c.uid), 0)
+        await c.send({"t": "top", "cat": cat, "rows": rows[:50], "me": me})
 
     # ---------- друзья ----------
     async def h_ping(self, c, m):
@@ -506,7 +537,7 @@ class Hub:
             if len(mt["members"]) <= 1:
                 for u in mt["members"]:
                     self.match_of.pop(u, None)
-                del self.matches[mid]
+                self.matches.pop(mid, None)
         await self.push(uid)
 
     async def h_rl(self, c, m):
@@ -540,7 +571,7 @@ try:
     async def index():
         for p in (os.path.join(HERE, "arena.html"), os.path.join(HERE, "..", "arena.html")):
             if os.path.exists(p):
-                return FileResponse(p, media_type="text/html")
+                return FileResponse(p, media_type="text/html", headers={"Cache-Control": "no-cache"})
         return JSONResponse({"ok": True, "game": "Asmena PRB", "online": len(hub.online)})
 
     @app.get("/health")
