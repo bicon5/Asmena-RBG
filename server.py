@@ -30,7 +30,7 @@ MODES = {"duel": {"min": 2, "max": 2}, "coop": {"min": 1, "max": 4}, "tvt": {"mi
 QUEUE_MIN = {"duel": 2, "coop": 2, "tvt": 2, "raid": 2}   # минимум игроков при поиске
 QUEUE_WAIT = 8.0                                # сек. ожидания, после которого запускаем неполную комнату
 SQUAD_MAX = 6
-CATEGORIES = ("gold", "wins", "kills", "bossWins", "raidWins", "bestStreak", "pvpWins", "titles", "magic")
+CATEGORIES = ("gold", "wins", "kills", "pvpWins")
 
 
 def clean_name(s):
@@ -57,9 +57,21 @@ class Store:
 
     def top(self, cat):
         rows = self.db.execute("SELECT s.uid,u.name,s.data FROM scores s JOIN users u ON u.uid=s.uid")
-        out = [{"uid": uid, "name": name, "v": json.loads(data).get(cat, 0)} for uid, name, data in rows]
+        out = []
+        for uid, name, data in rows:
+            d = json.loads(data)
+            out.append({"uid": uid, "name": name, "v": d.get(cat, 0), "pf": d.get("pf", {})})
         out.sort(key=lambda x: -x["v"])
         return out
+
+    def medal(self, uid):
+        """Лучшее место (1-3) игрока среди всех категорий: (место, категория)."""
+        best = (0, "")
+        for cat in CATEGORIES:
+            for i, r in enumerate(self.top(cat)[:3]):
+                if r["uid"] == uid and r["v"] > 0 and (best[0] == 0 or i + 1 < best[0]):
+                    best = (i + 1, cat)
+        return best
 
     def new_user(self, name):
         while True:
@@ -259,7 +271,13 @@ class Hub:
         for k in CATEGORIES:
             x = s.get(k)
             data[k] = max(0, min(x, 10**9)) if type(x) is int else 0
+        pf = m.get("pf") if isinstance(m.get("pf"), dict) else {}
+        clean = lambda key, n: "".join(ch for ch in str(pf.get(key) or "") if ch not in "<>&\"'")[:n]
+        data["pf"] = {"n": clean("n", 12), "tg": clean("tg", 4), "av": clean("av", 4) or "a0",
+                      "fr": clean("fr", 4) or "f1", "dc": clean("dc", 8) or "none"}
         self.store.set_score(c.uid, data)
+        p, cat = self.store.medal(c.uid)
+        await c.send({"t": "medal", "p": p, "c": cat})
 
     async def h_top(self, c, m):
         cat = m.get("cat")
