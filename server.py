@@ -30,7 +30,7 @@ MODES = {"duel": {"min": 2, "max": 2}, "coop": {"min": 1, "max": 4}, "tvt": {"mi
 QUEUE_MIN = {"duel": 2, "coop": 2, "tvt": 2, "raid": 2}   # минимум игроков при поиске
 QUEUE_WAIT = 8.0                                # сек. ожидания, после которого запускаем неполную комнату
 SQUAD_MAX = 6
-CATEGORIES = ("gold", "wins", "kills", "pvpWins")
+CATEGORIES = ("gold", "wins", "kills", "pvpWins", "rank")
 
 
 def clean_name(s):
@@ -274,7 +274,7 @@ class Hub:
         pf = m.get("pf") if isinstance(m.get("pf"), dict) else {}
         clean = lambda key, n: "".join(ch for ch in str(pf.get(key) or "") if ch not in "<>&\"'")[:n]
         data["pf"] = {"n": clean("n", 12), "tg": clean("tg", 4), "av": clean("av", 4) or "a0",
-                      "fr": clean("fr", 4) or "f1", "dc": clean("dc", 8) or "none"}
+                      "fr": clean("fr", 4) or "f1", "dc": clean("dc", 8) or "none", "bn": clean("bn", 4) or "b0"}
         self.store.set_score(c.uid, data)
         p, cat = self.store.medal(c.uid)
         await c.send({"t": "medal", "p": p, "c": cat})
