@@ -30,7 +30,7 @@ MODES = {"duel": {"min": 2, "max": 2}, "coop": {"min": 1, "max": 4}, "tvt": {"mi
 QUEUE_MIN = {"duel": 2, "coop": 2, "tvt": 2, "raid": 2}   # минимум игроков при поиске
 QUEUE_WAIT = 8.0                                # сек. ожидания, после которого запускаем неполную комнату
 SQUAD_MAX = 6
-CATEGORIES = ("gold", "wins", "kills", "pvpWins", "rank")
+CATEGORIES = ("gold", "wins", "kills", "pvpWins", "rank", "surv")
 
 
 def clean_name(s):
