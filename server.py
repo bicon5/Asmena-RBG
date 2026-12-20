@@ -1,5 +1,5 @@
 """
-Asmena PRB 7.0.0 — сервер друзей, взводов и подбора игроков.
+Asmena PRB 8.0.0 — сервер друзей, взводов, кланов и подбора игроков.
 
 Что делает:
   * выдаёт каждому игроку постоянный UID (8 цифр) и секретный токен;
@@ -7,7 +7,9 @@ Asmena PRB 7.0.0 — сервер друзей, взводов и подбора
   * взвод: приглашение друзей, лидер, запуск матча (дуэль / кооператив / 3 на 3);
   * быстрый поиск игры (очередь по режимам);
   * ретрансляция сообщений матча между игроками (relay), так что игрокам
-    не нужно обмениваться кодами.
+    не нужно обмениваться кодами;
+  * кланы: создание, список кланов, состав, роли (глава / офицер / участник),
+    приглашения друзей, заявки на вступление, исключение, смена названия и иконки.
 
 Запуск:
     pip install -r requirements.txt
@@ -30,6 +32,9 @@ MODES = {"duel": {"min": 2, "max": 2}, "coop": {"min": 1, "max": 4}, "tvt": {"mi
 QUEUE_MIN = {"duel": 2, "coop": 2, "tvt": 2, "raid": 2}   # минимум игроков при поиске
 QUEUE_WAIT = 8.0                                # сек. ожидания, после которого запускаем неполную комнату
 SQUAD_MAX = 6
+CLAN_MAX = 30                                   # максимум участников клана
+CLAN_ICONS = 8                                  # число иконок клана (0..7)
+ROLE_RANK = {"member": 0, "officer": 1, "leader": 2}
 CATEGORIES = ("gold", "wins", "kills", "pvpWins", "rank", "surv")
 EXTRA = ("bossWins", "raidWins", "bestStreak", "titles", "magic")   # доп. цифры для просмотра профиля
 
@@ -37,6 +42,17 @@ EXTRA = ("bossWins", "raidWins", "bestStreak", "titles", "magic")   # доп. ц
 def clean_name(s):
     s = " ".join(str(s or "").split())[:12]
     return s or "Игрок"
+
+
+def clean_clan_name(s):
+    s = " ".join(str(s or "").split())
+    s = "".join(ch for ch in s if ch not in "<>&\"'`\\")[:16].strip()
+    return s if len(s) >= 3 else None
+
+
+def clean_clan_tag(s):
+    s = "".join(ch for ch in str(s or "") if ch.isalnum())[:4].upper()
+    return s if len(s) >= 2 else None
 
 
 class Store:
@@ -48,6 +64,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS users(uid TEXT PRIMARY KEY, token TEXT, name TEXT, created REAL);
             CREATE TABLE IF NOT EXISTS friends(a TEXT, b TEXT, PRIMARY KEY(a,b));
             CREATE TABLE IF NOT EXISTS requests(frm TEXT, too TEXT, PRIMARY KEY(frm,too));
+            CREATE TABLE IF NOT EXISTS clans(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, tag TEXT, icon INTEGER, created REAL);
+            CREATE TABLE IF NOT EXISTS clan_members(uid TEXT PRIMARY KEY, cid INTEGER, role TEXT, joined REAL);
+            CREATE TABLE IF NOT EXISTS clan_invites(cid INTEGER, uid TEXT, frm TEXT, kind TEXT, PRIMARY KEY(cid,uid,kind));
             """
         )
         self.db.commit()
@@ -73,13 +92,17 @@ class Store:
     def top(self, cat):
         # LEFT JOIN: в рейтинге видны ВСЕ зарегистрированные игроки, даже если их нет в сети
         rows = self.db.execute("SELECT u.uid,u.name,s.data FROM users u LEFT JOIN scores s ON u.uid=s.uid")
+        tags = self.tag_map()
         out = []
         for uid, name, data in rows:
             try:
                 d = json.loads(data) if data else {}
             except ValueError:
                 d = {}
-            out.append({"uid": uid, "name": name, "v": d.get(cat, 0), "pf": d.get("pf", {})})
+            pf = d.get("pf", {})
+            if uid in tags:
+                pf = dict(pf, tg=tags[uid])
+            out.append({"uid": uid, "name": name, "v": d.get(cat, 0), "pf": pf})
         out.sort(key=lambda x: -x["v"])
         return out
 
@@ -146,6 +169,99 @@ class Store:
     def reqs_out(self, uid):
         return [r[0] for r in self.db.execute("SELECT too FROM requests WHERE frm=?", (uid,))]
 
+    # ---------- кланы ----------
+    def tag_map(self):
+        return dict(self.db.execute("SELECT m.uid, c.tag FROM clan_members m JOIN clans c ON c.id=m.cid").fetchall())
+
+    def clan_of(self, uid):
+        r = self.db.execute("SELECT cid FROM clan_members WHERE uid=?", (uid,)).fetchone()
+        return r[0] if r else None
+
+    def role_of(self, uid):
+        r = self.db.execute("SELECT role FROM clan_members WHERE uid=?", (uid,)).fetchone()
+        return r[0] if r else None
+
+    def clan(self, cid):
+        r = self.db.execute("SELECT id,name,tag,icon,created FROM clans WHERE id=?", (cid,)).fetchone()
+        return {"id": r[0], "name": r[1], "tag": r[2], "icon": r[3], "created": r[4]} if r else None
+
+    def clans(self):
+        rows = self.db.execute("SELECT id,name,tag,icon,created FROM clans").fetchall()
+        return [{"id": r[0], "name": r[1], "tag": r[2], "icon": r[3], "created": r[4]} for r in rows]
+
+    def clan_members(self, cid):
+        rows = self.db.execute("SELECT uid,role FROM clan_members WHERE cid=? ORDER BY joined", (cid,)).fetchall()
+        rows.sort(key=lambda r: -ROLE_RANK.get(r[1], 0))
+        return rows
+
+    def clan_count(self, cid):
+        return self.db.execute("SELECT COUNT(*) FROM clan_members WHERE cid=?", (cid,)).fetchone()[0]
+
+    def clan_taken(self, name, tag, skip=None):
+        for c in self.clans():
+            if c["id"] == skip:
+                continue
+            if c["name"].lower() == name.lower():
+                return "Клан с таким названием уже есть"
+            if c["tag"] == tag:
+                return "Такое определение (тег) уже занято"
+        return None
+
+    def create_clan(self, uid, name, tag, icon):
+        cur = self.db.execute("INSERT INTO clans(name,tag,icon,created) VALUES(?,?,?,?)", (name, tag, icon, time.time()))
+        cid = cur.lastrowid
+        self.db.execute("INSERT OR REPLACE INTO clan_members VALUES(?,?,?,?)", (uid, cid, "leader", time.time()))
+        self.db.execute("DELETE FROM clan_invites WHERE uid=?", (uid,))
+        self.db.commit()
+        return cid
+
+    def edit_clan(self, cid, name, tag, icon):
+        self.db.execute("UPDATE clans SET name=?, tag=?, icon=? WHERE id=?", (name, tag, icon, cid))
+        self.db.commit()
+
+    def add_member(self, uid, cid, role="member"):
+        self.db.execute("INSERT OR REPLACE INTO clan_members VALUES(?,?,?,?)", (uid, cid, role, time.time()))
+        self.db.execute("DELETE FROM clan_invites WHERE uid=?", (uid,))
+        self.db.commit()
+
+    def set_role(self, uid, role):
+        self.db.execute("UPDATE clan_members SET role=? WHERE uid=?", (role, uid))
+        self.db.commit()
+
+    def remove_member(self, uid):
+        self.db.execute("DELETE FROM clan_members WHERE uid=?", (uid,))
+        self.db.commit()
+
+    def delete_clan(self, cid):
+        self.db.execute("DELETE FROM clan_members WHERE cid=?", (cid,))
+        self.db.execute("DELETE FROM clan_invites WHERE cid=?", (cid,))
+        self.db.execute("DELETE FROM clans WHERE id=?", (cid,))
+        self.db.commit()
+
+    def cinv_add(self, cid, uid, frm, kind):
+        self.db.execute("INSERT OR REPLACE INTO clan_invites VALUES(?,?,?,?)", (cid, uid, frm, kind))
+        self.db.commit()
+
+    def cinv_has(self, cid, uid, kind):
+        return self.db.execute("SELECT 1 FROM clan_invites WHERE cid=? AND uid=? AND kind=?", (cid, uid, kind)).fetchone() is not None
+
+    def cinv_del(self, cid, uid, kind=None):
+        if kind:
+            self.db.execute("DELETE FROM clan_invites WHERE cid=? AND uid=? AND kind=?", (cid, uid, kind))
+        else:
+            self.db.execute("DELETE FROM clan_invites WHERE cid=? AND uid=?", (cid, uid))
+        self.db.commit()
+
+    def cinvs_for(self, uid):
+        return self.db.execute("SELECT cid,frm FROM clan_invites WHERE uid=? AND kind='inv'", (uid,)).fetchall()
+
+    def cinv_count(self, cid):
+        return self.db.execute("SELECT COUNT(*) FROM clan_invites WHERE cid=? AND kind='inv'", (cid,)).fetchone()[0]
+
+    def creqs(self, cid):
+        return [r[0] for r in self.db.execute("SELECT uid FROM clan_invites WHERE cid=? AND kind='req'", (cid,))]
+
+
 
 class Conn:
     def __init__(self, send_text):
@@ -167,6 +283,8 @@ class Hub:
         "find", "freq", "facc", "fdec", "frem", "name", "ping",
         "sq_inv", "sq_join", "sq_decline", "sq_leave", "sq_kick", "sq_start",
         "queue", "unqueue", "mleave", "rl", "stats", "top", "prof",
+        "cl_get", "cl_create", "cl_edit", "cl_list", "cl_view", "cl_inv", "cl_acc", "cl_dec", "cl_join",
+        "cl_racc", "cl_rdec", "cl_pro", "cl_dem", "cl_xfer", "cl_kick", "cl_leave",
     }
 
     def __init__(self, store):
@@ -198,7 +316,8 @@ class Hub:
     def build_state(self, uid):
         fr = []
         for f in self.store.friends(uid):
-            fr.append({"uid": f, "name": self.name(f), "online": f in self.online, "squad": self.squad_of.get(f)})
+            fr.append({"uid": f, "name": self.name(f), "online": f in self.online, "squad": self.squad_of.get(f),
+                       "cl": 1 if self.store.clan_of(f) else 0})
         fr.sort(key=lambda x: (not x["online"], x["name"].lower()))
         sq = None
         sid = self.squad_of.get(uid)
@@ -267,6 +386,7 @@ class Hub:
         self.online[uid] = c
         await c.send({"t": "authok", "uid": uid, "token": token, "name": name})
         await self.push(uid)
+        await self.push_clan(uid)
         await self.presence(uid, True)
 
     async def disconnect(self, c, notify=True):
@@ -300,6 +420,9 @@ class Hub:
         data["pf"] = {"n": clean("n", 12), "tg": clean("tg", 4), "av": clean("av", 6) or "a0",
                       "fr": clean("fr", 8) or "f1", "dc": clean("dc", 10) or "none", "bn": clean("bn", 8) or "b0",
                       "eq": clean("eq", 14), "cl": clean("cl", 10), "lv": max(0, min(lv, 100000)) if type(lv) is int else 0}
+        ctag = self.store.tag_map().get(uid)
+        if ctag:
+            data["pf"]["tg"] = ctag
         data["seen"] = int(time.time())
         self.store.set_score(uid, data)
         return True
@@ -331,7 +454,15 @@ class Hub:
                 rel = "sent"
             elif self.store.has_req(uid, viewer):
                 rel = "incoming"
-        return {"t": "prof", "uid": uid, "name": u["name"], "online": uid in self.online, "pf": d.get("pf", {}),
+        pf = dict(d.get("pf", {}))
+        cl = None
+        cid = self.store.clan_of(uid)
+        if cid:
+            c = self.store.clan(cid)
+            if c:
+                cl = {"id": cid, "name": c["name"], "tag": c["tag"], "icon": c["icon"], "role": self.store.role_of(uid)}
+                pf["tg"] = c["tag"]
+        return {"t": "prof", "uid": uid, "name": u["name"], "online": uid in self.online, "pf": pf, "clan": cl,
                 "s": {k: d.get(k, 0) for k in CATEGORIES + EXTRA}, "seen": d.get("seen", 0), "pl": places, "rel": rel}
 
     async def h_prof(self, c, m):
@@ -579,6 +710,255 @@ class Hub:
                     await self.try_match(mode)
                 except Exception:
                     pass
+
+    # ---------- кланы ----------
+    def clan_payload(self, cid):
+        c = self.store.clan(cid)
+        if not c:
+            return None
+        mem = []
+        for u, role in self.store.clan_members(cid):
+            d = self.store.score(u)
+            pf = dict(d.get("pf", {}))
+            pf["tg"] = c["tag"]
+            mem.append({"uid": u, "name": self.name(u), "role": role, "online": u in self.online, "pf": pf,
+                        "seen": d.get("seen", 0)})
+        return {"id": cid, "name": c["name"], "tag": c["tag"], "icon": c["icon"], "max": CLAN_MAX, "members": mem}
+
+    async def push_clan(self, uid):
+        if uid not in self.online:
+            return
+        cid = self.store.clan_of(uid)
+        out = {"t": "clan", "clan": None, "role": "", "reqs": [], "inv": []}
+        if cid:
+            out["clan"] = self.clan_payload(cid)
+            out["role"] = self.store.role_of(uid) or "member"
+            if ROLE_RANK.get(out["role"], 0) >= 1:
+                out["reqs"] = [{"uid": u, "name": self.name(u)} for u in self.store.creqs(cid)]
+        else:
+            for icid, frm in self.store.cinvs_for(uid):
+                c = self.store.clan(icid)
+                if c:
+                    out["inv"].append({"cid": icid, "name": c["name"], "tag": c["tag"], "icon": c["icon"], "from": self.name(frm)})
+        await self.to(uid, out)
+
+    async def push_clan_all(self, cid):
+        for u, _ in self.store.clan_members(cid):
+            await self.push_clan(u)
+
+    async def err(self, c, msg):
+        await c.send({"t": "err", "msg": msg})
+
+    def clan_ctx(self, uid):
+        cid = self.store.clan_of(uid)
+        if not cid:
+            return None, 0
+        return cid, ROLE_RANK.get(self.store.role_of(uid), 0)
+
+    def check_clan_fields(self, m, skip=None):
+        name = clean_clan_name(m.get("name"))
+        tag = clean_clan_tag(m.get("tag"))
+        icon = m.get("icon")
+        icon = icon if type(icon) is int and 0 <= icon < CLAN_ICONS else 0
+        if not name:
+            return None, "Название клана: от 3 до 16 символов"
+        if not tag:
+            return None, "Определение (тег): 2–4 буквы или цифры"
+        bad = self.store.clan_taken(name, tag, skip)
+        if bad:
+            return None, bad
+        return (name, tag, icon), None
+
+    async def h_cl_get(self, c, m):
+        await self.push_clan(c.uid)
+
+    async def h_cl_create(self, c, m):
+        me = c.uid
+        if self.store.clan_of(me):
+            return await self.err(c, "Вы уже состоите в клане")
+        vals, bad = self.check_clan_fields(m)
+        if bad:
+            return await self.err(c, bad)
+        cid = self.store.create_clan(me, *vals)
+        invited = []
+        inv = m.get("inv")
+        for u in (inv if isinstance(inv, list) else [])[: CLAN_MAX - 1]:
+            u = str(u)
+            if self.store.are_friends(me, u) and not self.store.clan_of(u):
+                self.store.cinv_add(cid, u, me, "inv")
+                invited.append(u)
+        await self.push_clan(me)
+        for u in invited:
+            await self.push_clan(u)
+        await c.send({"t": "note", "k": "info", "msg": "Клан «" + vals[0] + "» создан"})
+
+    async def h_cl_edit(self, c, m):
+        cid, rank = self.clan_ctx(c.uid)
+        if not cid or rank < 2:
+            return await self.err(c, "Менять клан может только глава")
+        vals, bad = self.check_clan_fields(m, skip=cid)
+        if bad:
+            return await self.err(c, bad)
+        self.store.edit_clan(cid, *vals)
+        await self.push_clan_all(cid)
+        await c.send({"t": "note", "k": "info", "msg": "Клан обновлён"})
+
+    def row_of(self, cl, viewer):
+        cid = cl["id"]
+        lead = next((u for u, r in self.store.clan_members(cid) if r == "leader"), None)
+        return {"id": cid, "name": cl["name"], "tag": cl["tag"], "icon": cl["icon"], "n": self.store.clan_count(cid),
+                "max": CLAN_MAX, "leader": self.name(lead) if lead else "", "req": self.store.cinv_has(cid, viewer, "req")}
+
+    async def h_cl_list(self, c, m):
+        rows = [self.row_of(cl, c.uid) for cl in self.store.clans()]
+        rows.sort(key=lambda r: (-r["n"], r["name"].lower()))
+        await c.send({"t": "cl_list", "rows": rows[:100]})
+
+    async def h_cl_view(self, c, m):
+        try:
+            cid = int(m.get("cid"))
+        except (TypeError, ValueError):
+            return
+        pl = self.clan_payload(cid)
+        await c.send({"t": "cl_view", "clan": pl, "req": self.store.cinv_has(cid, c.uid, "req") if pl else False})
+
+    async def h_cl_inv(self, c, m):
+        me, to = c.uid, str(m.get("to") or "")
+        cid, rank = self.clan_ctx(me)
+        if not cid or rank < 1:
+            return await self.err(c, "Приглашать могут глава и офицеры")
+        if not self.store.are_friends(me, to):
+            return await self.err(c, "Приглашать в клан можно только друзей")
+        if self.store.clan_of(to):
+            return await self.err(c, "Этот игрок уже в клане")
+        if self.store.clan_count(cid) + self.store.cinv_count(cid) >= CLAN_MAX:
+            return await self.err(c, "В клане нет свободных мест")
+        self.store.cinv_add(cid, to, me, "inv")
+        await self.push_clan(to)
+        await c.send({"t": "note", "k": "info", "msg": "Приглашение отправлено: " + self.name(to)})
+
+    async def h_cl_acc(self, c, m):
+        me = c.uid
+        try:
+            cid = int(m.get("cid"))
+        except (TypeError, ValueError):
+            return
+        if self.store.clan_of(me):
+            return await self.err(c, "Вы уже состоите в клане")
+        if not self.store.cinv_has(cid, me, "inv") or not self.store.clan(cid):
+            await self.push_clan(me)
+            return await self.err(c, "Приглашение больше не действует")
+        if self.store.clan_count(cid) >= CLAN_MAX:
+            return await self.err(c, "В клане нет свободных мест")
+        self.store.add_member(me, cid)
+        await self.push_clan_all(cid)
+
+    async def h_cl_dec(self, c, m):
+        try:
+            cid = int(m.get("cid"))
+        except (TypeError, ValueError):
+            return
+        self.store.cinv_del(cid, c.uid, "inv")
+        await self.push_clan(c.uid)
+
+    async def h_cl_join(self, c, m):
+        me = c.uid
+        try:
+            cid = int(m.get("cid"))
+        except (TypeError, ValueError):
+            return
+        if self.store.clan_of(me):
+            return await self.err(c, "Вы уже состоите в клане")
+        if not self.store.clan(cid):
+            return await self.err(c, "Клан не найден")
+        if self.store.clan_count(cid) >= CLAN_MAX:
+            return await self.err(c, "В клане нет свободных мест")
+        self.store.cinv_add(cid, me, me, "req")
+        for u, r in self.store.clan_members(cid):
+            if ROLE_RANK.get(r, 0) >= 1:
+                await self.push_clan(u)
+                await self.to(u, {"t": "note", "k": "info", "msg": self.name(me) + " просится в клан"})
+
+    async def h_cl_racc(self, c, m):
+        me, u = c.uid, str(m.get("uid") or "")
+        cid, rank = self.clan_ctx(me)
+        if not cid or rank < 1 or not self.store.cinv_has(cid, u, "req"):
+            return
+        if self.store.clan_of(u):
+            self.store.cinv_del(cid, u, "req")
+            await self.push_clan_all(cid)
+            return await self.err(c, "Игрок уже в другом клане")
+        if self.store.clan_count(cid) >= CLAN_MAX:
+            return await self.err(c, "В клане нет свободных мест")
+        self.store.add_member(u, cid)
+        await self.push_clan_all(cid)
+        await self.to(u, {"t": "note", "k": "info", "msg": "Вас приняли в клан"})
+
+    async def h_cl_rdec(self, c, m):
+        me, u = c.uid, str(m.get("uid") or "")
+        cid, rank = self.clan_ctx(me)
+        if not cid or rank < 1:
+            return
+        self.store.cinv_del(cid, u, "req")
+        await self.push_clan_all(cid)
+        await self.push_clan(u)
+
+    async def h_cl_pro(self, c, m):
+        me, u = c.uid, str(m.get("uid") or "")
+        cid, rank = self.clan_ctx(me)
+        if not cid or rank < 2 or self.store.clan_of(u) != cid or self.store.role_of(u) != "member":
+            return
+        self.store.set_role(u, "officer")
+        await self.push_clan_all(cid)
+        await self.to(u, {"t": "note", "k": "info", "msg": "Вас повысили до офицера клана"})
+
+    async def h_cl_dem(self, c, m):
+        me, u = c.uid, str(m.get("uid") or "")
+        cid, rank = self.clan_ctx(me)
+        if not cid or rank < 2 or self.store.clan_of(u) != cid or self.store.role_of(u) != "officer":
+            return
+        self.store.set_role(u, "member")
+        await self.push_clan_all(cid)
+
+    async def h_cl_xfer(self, c, m):
+        me, u = c.uid, str(m.get("uid") or "")
+        cid, rank = self.clan_ctx(me)
+        if not cid or rank < 2 or u == me or self.store.clan_of(u) != cid:
+            return
+        self.store.set_role(u, "leader")
+        self.store.set_role(me, "officer")
+        await self.push_clan_all(cid)
+        await self.to(u, {"t": "note", "k": "info", "msg": "Теперь вы глава клана"})
+
+    async def h_cl_kick(self, c, m):
+        me, u = c.uid, str(m.get("uid") or "")
+        cid, rank = self.clan_ctx(me)
+        if not cid or rank < 1 or u == me or self.store.clan_of(u) != cid:
+            return
+        if ROLE_RANK.get(self.store.role_of(u), 0) >= rank:
+            return await self.err(c, "Этого игрока исключить нельзя")
+        self.store.remove_member(u)
+        await self.push_clan_all(cid)
+        await self.push_clan(u)
+        await self.to(u, {"t": "note", "k": "info", "msg": "Вас исключили из клана"})
+
+    async def h_cl_leave(self, c, m):
+        me = c.uid
+        cid, rank = self.clan_ctx(me)
+        if not cid:
+            return
+        if rank == 2:
+            others = [(u, r) for u, r in self.store.clan_members(cid) if u != me]
+            if not others:
+                self.store.delete_clan(cid)
+                await self.push_clan(me)
+                return await c.send({"t": "note", "k": "info", "msg": "Клан распущен"})
+            heir = max(others, key=lambda x: ROLE_RANK.get(x[1], 0))[0]   # офицер, а если их нет — самый старый участник
+            self.store.set_role(heir, "leader")
+            await self.to(heir, {"t": "note", "k": "info", "msg": "Прежний глава вышел — теперь вы глава клана"})
+        self.store.remove_member(me)
+        await self.push_clan_all(cid)
+        await self.push_clan(me)
 
     # ---------- матч ----------
     async def start_match(self, mode, uids):
