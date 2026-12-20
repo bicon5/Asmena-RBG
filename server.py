@@ -1,5 +1,5 @@
 """
-Asmena PRB — сервер друзей, взводов и подбора игроков.
+Asmena PRB 7.0.0 — сервер друзей, взводов и подбора игроков.
 
 Что делает:
   * выдаёт каждому игроку постоянный UID (8 цифр) и секретный токен;
@@ -31,6 +31,7 @@ QUEUE_MIN = {"duel": 2, "coop": 2, "tvt": 2, "raid": 2}   # минимум иг�
 QUEUE_WAIT = 8.0                                # сек. ожидания, после которого запускаем неполную комнату
 SQUAD_MAX = 6
 CATEGORIES = ("gold", "wins", "kills", "pvpWins", "rank", "surv")
+EXTRA = ("bossWins", "raidWins", "bestStreak", "titles", "magic")   # доп. цифры для просмотра профиля
 
 
 def clean_name(s):
@@ -55,11 +56,29 @@ class Store:
         self.db.execute("INSERT OR REPLACE INTO scores VALUES(?,?)", (uid, json.dumps(data)))
         self.db.commit()
 
+    def score(self, uid):
+        r = self.db.execute("SELECT data FROM scores WHERE uid=?", (uid,)).fetchone()
+        try:
+            return json.loads(r[0]) if r else {}
+        except ValueError:
+            return {}
+
+    def touch(self, uid):
+        """Запоминает время последнего визита (рейтинг при этом остаётся в базе и виден офлайн)."""
+        d = self.score(uid)
+        if d:
+            d["seen"] = int(time.time())
+            self.set_score(uid, d)
+
     def top(self, cat):
-        rows = self.db.execute("SELECT s.uid,u.name,s.data FROM scores s JOIN users u ON u.uid=s.uid")
+        # LEFT JOIN: в рейтинге видны ВСЕ зарегистрированные игроки, даже если их нет в сети
+        rows = self.db.execute("SELECT u.uid,u.name,s.data FROM users u LEFT JOIN scores s ON u.uid=s.uid")
         out = []
         for uid, name, data in rows:
-            d = json.loads(data)
+            try:
+                d = json.loads(data) if data else {}
+            except ValueError:
+                d = {}
             out.append({"uid": uid, "name": name, "v": d.get(cat, 0), "pf": d.get("pf", {})})
         out.sort(key=lambda x: -x["v"])
         return out
@@ -147,7 +166,7 @@ class Hub:
     HANDLERS = {
         "find", "freq", "facc", "fdec", "frem", "name", "ping",
         "sq_inv", "sq_join", "sq_decline", "sq_leave", "sq_kick", "sq_start",
-        "queue", "unqueue", "mleave", "rl", "stats", "top",
+        "queue", "unqueue", "mleave", "rl", "stats", "top", "prof",
     }
 
     def __init__(self, store):
@@ -256,6 +275,10 @@ class Hub:
         if not uid or self.online.get(uid) is not c:
             return
         del self.online[uid]
+        try:
+            self.store.touch(uid)
+        except Exception:
+            pass
         await self.unqueue_user(uid)
         await self.leave_squad(uid)
         await self.leave_match(uid)
@@ -263,29 +286,62 @@ class Hub:
             await self.presence(uid, False)
 
     # ---------- рейтинг ----------
-    async def h_stats(self, c, m):
+    def save_stats(self, uid, m):
         s = m.get("s")
         if not isinstance(s, dict):
-            return
+            return False
         data = {}
-        for k in CATEGORIES:
+        for k in CATEGORIES + EXTRA:
             x = s.get(k)
             data[k] = max(0, min(x, 10**9)) if type(x) is int else 0
         pf = m.get("pf") if isinstance(m.get("pf"), dict) else {}
         clean = lambda key, n: "".join(ch for ch in str(pf.get(key) or "") if ch not in "<>&\"'")[:n]
-        data["pf"] = {"n": clean("n", 12), "tg": clean("tg", 4), "av": clean("av", 4) or "a0",
-                      "fr": clean("fr", 4) or "f1", "dc": clean("dc", 8) or "none", "bn": clean("bn", 4) or "b0"}
-        self.store.set_score(c.uid, data)
+        lv = pf.get("lv")
+        data["pf"] = {"n": clean("n", 12), "tg": clean("tg", 4), "av": clean("av", 6) or "a0",
+                      "fr": clean("fr", 8) or "f1", "dc": clean("dc", 10) or "none", "bn": clean("bn", 8) or "b0",
+                      "eq": clean("eq", 14), "cl": clean("cl", 10), "lv": max(0, min(lv, 100000)) if type(lv) is int else 0}
+        data["seen"] = int(time.time())
+        self.store.set_score(uid, data)
+        return True
+
+    async def h_stats(self, c, m):
+        if not self.save_stats(c.uid, m):
+            return
         p, cat = self.store.medal(c.uid)
         await c.send({"t": "medal", "p": p, "c": cat})
+
+    def top_payload(self, cat, uid=None):
+        rows = self.store.top(cat)
+        me = next((i + 1 for i, r in enumerate(rows) if r["uid"] == uid), 0) if uid else 0
+        return {"t": "top", "cat": cat, "rows": rows[:50], "me": me}
+
+    def prof_payload(self, uid, viewer=None):
+        u = self.store.get(uid) if uid and uid.isdigit() else None
+        if not u:
+            return {"t": "prof", "uid": uid, "none": True}
+        d = self.store.score(uid)
+        places = {}
+        for cat in CATEGORIES:
+            places[cat] = next((i + 1 for i, r in enumerate(self.store.top(cat)) if r["uid"] == uid), 0)
+        rel = None
+        if viewer and viewer != uid:
+            if self.store.are_friends(viewer, uid):
+                rel = "friend"
+            elif self.store.has_req(viewer, uid):
+                rel = "sent"
+            elif self.store.has_req(uid, viewer):
+                rel = "incoming"
+        return {"t": "prof", "uid": uid, "name": u["name"], "online": uid in self.online, "pf": d.get("pf", {}),
+                "s": {k: d.get(k, 0) for k in CATEGORIES + EXTRA}, "seen": d.get("seen", 0), "pl": places, "rel": rel}
+
+    async def h_prof(self, c, m):
+        await c.send(self.prof_payload(str(m.get("uid") or "").strip()[:12], c.uid))
 
     async def h_top(self, c, m):
         cat = m.get("cat")
         if cat not in CATEGORIES:
             return
-        rows = self.store.top(cat)
-        me = next((i + 1 for i, r in enumerate(rows) if r["uid"] == c.uid), 0)
-        await c.send({"t": "top", "cat": cat, "rows": rows[:50], "me": me})
+        await c.send(self.top_payload(cat, c.uid))
 
     # ---------- друзья ----------
     async def h_ping(self, c, m):
@@ -573,7 +629,8 @@ hub = Hub(Store(DB_PATH))
 
 try:
     from contextlib import asynccontextmanager
-    from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+    from fastapi import Body, FastAPI, WebSocket, WebSocketDisconnect
+    from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import FileResponse, JSONResponse
 
     @asynccontextmanager
@@ -583,6 +640,7 @@ try:
         task.cancel()
 
     app = FastAPI(lifespan=lifespan)
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
     HERE = os.path.dirname(os.path.abspath(__file__))
 
     @app.get("/")
@@ -591,6 +649,26 @@ try:
             if os.path.exists(p):
                 return FileResponse(p, media_type="text/html", headers={"Cache-Control": "no-cache"})
         return JSONResponse({"ok": True, "game": "Asmena PRB", "online": len(hub.online)})
+
+    # --- HTTP-запасной путь: рейтинг и профили работают и без WebSocket-соединения ---
+    @app.get("/api/top")
+    async def api_top(cat: str = "gold"):
+        if cat not in CATEGORIES:
+            return JSONResponse({"ok": False}, status_code=400)
+        return hub.top_payload(cat)
+
+    @app.get("/api/prof")
+    async def api_prof(uid: str = ""):
+        return hub.prof_payload(uid.strip()[:12])
+
+    @app.post("/api/stats")
+    async def api_stats(body: dict = Body(...)):
+        uid = str(body.get("uid") or "")
+        token = str(body.get("token") or "")
+        u = hub.store.get(uid) if uid else None
+        if not u or not secrets.compare_digest(u["token"], token):
+            return JSONResponse({"ok": False}, status_code=403)
+        return {"ok": hub.save_stats(uid, body)}
 
     @app.get("/health")
     async def health():
