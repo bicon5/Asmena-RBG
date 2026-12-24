@@ -1,5 +1,5 @@
 """
-Asmena PRB 8.0.0 — сервер друзей, взводов, кланов и подбора игроков.
+Asmena PRB 11.0.0 — сервер друзей, взводов, кланов и подбора игроков.
 
 Что делает:
   * выдаёт каждому игроку постоянный UID (8 цифр) и секретный токен;
@@ -23,6 +23,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import secrets
 import sqlite3
 import time
@@ -37,6 +38,17 @@ CLAN_ICONS = 8                                  # число иконок кла
 ROLE_RANK = {"member": 0, "officer": 1, "leader": 2}
 CATEGORIES = ("gold", "wins", "kills", "pvpWins", "rank", "surv")
 EXTRA = ("bossWins", "raidWins", "bestStreak", "titles", "magic")   # доп. цифры для просмотра профиля
+
+
+AVATAR_RE = re.compile(r"data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+")
+
+
+def avatar_hash(s):
+    """Тот же FNV-1a, что и в arena.html."""
+    h = 2166136261
+    for ch in s:
+        h = ((h ^ ord(ch)) * 16777619) & 0xFFFFFFFF
+    return "p%05x" % (h & 0xFFFFF)
 
 
 def clean_name(s):
@@ -61,6 +73,8 @@ class Store:
         self.db.executescript(
             """
             CREATE TABLE IF NOT EXISTS scores(uid TEXT PRIMARY KEY, data TEXT);
+            CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE IF NOT EXISTS avatars(uid TEXT PRIMARY KEY, h TEXT, d TEXT);
             CREATE TABLE IF NOT EXISTS users(uid TEXT PRIMARY KEY, token TEXT, name TEXT, created REAL);
             CREATE TABLE IF NOT EXISTS friends(a TEXT, b TEXT, PRIMARY KEY(a,b));
             CREATE TABLE IF NOT EXISTS requests(frm TEXT, too TEXT, PRIMARY KEY(frm,too));
@@ -69,7 +83,53 @@ class Store:
             CREATE TABLE IF NOT EXISTS clan_invites(cid INTEGER, uid TEXT, frm TEXT, kind TEXT, PRIMARY KEY(cid,uid,kind));
             """
         )
+        # метка базы: если диск стёрли, она меняется, и кланы восстанавливаются с телефонов
+        self.db.execute("INSERT OR IGNORE INTO meta VALUES('epoch',?)", (secrets.token_hex(6),))
         self.db.commit()
+        self.epoch = self.db.execute("SELECT v FROM meta WHERE k='epoch'").fetchone()[0]
+
+    # ---------- аватары из галереи ----------
+    def set_avatar(self, uid, d):
+        if not isinstance(d, str) or len(d) > 30000 or not AVATAR_RE.fullmatch(d):
+            return False
+        self.db.execute("INSERT OR REPLACE INTO avatars VALUES(?,?,?)", (uid, avatar_hash(d), d))
+        self.db.commit()
+        return True
+
+    def avatar(self, h):
+        r = self.db.execute("SELECT d FROM avatars WHERE h=?", (h,)).fetchone()
+        return r[0] if r else ""
+
+    def look(self, uid):
+        pf = self.score(uid).get("pf", {})
+        return {"av": pf.get("av", "a0"), "fr": pf.get("fr", "f1")}
+
+    # ---------- восстановление после потери базы ----------
+    def restore(self, uid, clan, friends):
+        if isinstance(friends, dict) and friends.get("ep") != self.epoch and isinstance(friends.get("ids"), list):
+            for f in friends["ids"][:100]:
+                f = str(f)
+                if f != uid and len(f) == 8 and f.isdigit():
+                    self.add_friends(uid, f)
+        if not isinstance(clan, dict) or clan.get("ep") == self.epoch or self.clan_of(uid):
+            return
+        name, tag = clean_clan_name(clan.get("name")), clean_clan_tag(clan.get("tag"))
+        if not name or not tag:
+            return
+        icon = clan.get("icon")
+        icon = icon if type(icon) is int and 0 <= icon < CLAN_ICONS else 0
+        role = clan.get("role") if clan.get("role") in ROLE_RANK else "member"
+        same = [c for c in self.clans() if c["tag"] == tag and c["name"].lower() == name.lower()]
+        if same:
+            cid = same[0]["id"]
+            if self.clan_count(cid) >= CLAN_MAX:
+                return
+            if role == "leader" and any(r == "leader" for _, r in self.clan_members(cid)):
+                role = "officer"
+            self.add_member(uid, cid, role)
+        elif not self.clan_taken(name, tag):
+            cid = self.create_clan(uid, name, tag, icon)
+            self.set_role(uid, role)
 
     def set_score(self, uid, data):
         self.db.execute("INSERT OR REPLACE INTO scores VALUES(?,?)", (uid, json.dumps(data)))
@@ -280,7 +340,7 @@ class Conn:
 
 class Hub:
     HANDLERS = {
-        "find", "freq", "facc", "fdec", "frem", "name", "ping",
+        "find", "av_set", "av_get", "freq", "facc", "fdec", "frem", "name", "ping",
         "sq_inv", "sq_join", "sq_decline", "sq_leave", "sq_kick", "sq_start",
         "queue", "unqueue", "mleave", "rl", "stats", "top", "prof",
         "cl_get", "cl_create", "cl_edit", "cl_list", "cl_view", "cl_inv", "cl_acc", "cl_dec", "cl_join",
@@ -316,8 +376,10 @@ class Hub:
     def build_state(self, uid):
         fr = []
         for f in self.store.friends(uid):
+            if not self.store.get(f):
+                continue
             fr.append({"uid": f, "name": self.name(f), "online": f in self.online, "squad": self.squad_of.get(f),
-                       "cl": 1 if self.store.clan_of(f) else 0})
+                       "cl": 1 if self.store.clan_of(f) else 0, **self.store.look(f)})
         fr.sort(key=lambda x: (not x["online"], x["name"].lower()))
         sq = None
         sid = self.squad_of.get(uid)
@@ -326,13 +388,14 @@ class Hub:
             sq = {
                 "sid": sid,
                 "leader": s["leader"],
-                "members": [{"uid": m, "name": self.name(m)} for m in s["members"]],
+                "members": [{"uid": m, "name": self.name(m), **self.store.look(m)} for m in s["members"]],
             }
         qm, _ = self.queue_of(uid)
         return {
             "t": "state",
             "friends": fr,
-            "req_in": [{"uid": u, "name": self.name(u)} for u in self.store.reqs_in(uid)],
+            "req_in": [{"uid": u, "name": self.name(u), **self.store.look(u)} for u in self.store.reqs_in(uid)],
+            "ep": self.store.epoch,
             "req_out": [{"uid": u, "name": self.name(u)} for u in self.store.reqs_out(uid)],
             "squad": sq,
             "queue": qm,
@@ -384,10 +447,17 @@ class Hub:
             await self.disconnect(old, notify=False)
         c.uid = uid
         self.online[uid] = c
-        await c.send({"t": "authok", "uid": uid, "token": token, "name": name})
+        self.store.restore(uid, m.get("clbk"), m.get("frbk"))
+        await c.send({"t": "authok", "uid": uid, "token": token, "name": name, "ep": self.store.epoch})
         await self.push(uid)
         await self.push_clan(uid)
         await self.presence(uid, True)
+        # участники восстановленного клана сразу видят вернувшегося
+        cid = self.store.clan_of(uid)
+        if cid:
+            for u2, _ in self.store.clan_members(cid):
+                if u2 != uid:
+                    await self.push_clan(u2)
 
     async def disconnect(self, c, notify=True):
         uid = c.uid
@@ -419,6 +489,7 @@ class Hub:
         lv = pf.get("lv")
         data["pf"] = {"n": clean("n", 12), "tg": clean("tg", 4), "av": clean("av", 6) or "a0",
                       "fr": clean("fr", 8) or "f1", "dc": clean("dc", 10) or "none", "bn": clean("bn", 8) or "b0",
+                      "bg": pf.get("bg") & 31 if type(pf.get("bg")) is int else 0,
                       "eq": clean("eq", 14), "cl": clean("cl", 10), "lv": max(0, min(lv, 100000)) if type(lv) is int else 0}
         ctag = self.store.tag_map().get(uid)
         if ctag:
@@ -464,6 +535,15 @@ class Hub:
                 pf["tg"] = c["tag"]
         return {"t": "prof", "uid": uid, "name": u["name"], "online": uid in self.online, "pf": pf, "clan": cl,
                 "s": {k: d.get(k, 0) for k in CATEGORIES + EXTRA}, "seen": d.get("seen", 0), "pl": places, "rel": rel}
+
+    async def h_av_set(self, c, m):
+        self.store.set_avatar(c.uid, m.get("d"))
+
+    async def h_av_get(self, c, m):
+        h = str(m.get("h") or "")[:6]
+        d = self.store.avatar(h)
+        if d:
+            await c.send({"t": "av", "h": h, "d": d})
 
     async def h_prof(self, c, m):
         await c.send(self.prof_payload(str(m.get("uid") or "").strip()[:12], c.uid))
@@ -729,7 +809,7 @@ class Hub:
         if uid not in self.online:
             return
         cid = self.store.clan_of(uid)
-        out = {"t": "clan", "clan": None, "role": "", "reqs": [], "inv": []}
+        out = {"t": "clan", "ep": self.store.epoch, "clan": None, "role": "", "reqs": [], "inv": []}
         if cid:
             out["clan"] = self.clan_payload(cid)
             out["role"] = self.store.role_of(uid) or "member"
@@ -971,7 +1051,7 @@ class Hub:
         for i, u in enumerate(uids):
             self.match_of[u] = mid
             await self.unqueue_user(u, push=False)
-            roster.append({"uid": u, "id": i, "name": self.name(u)})
+            roster.append({"uid": u, "id": i, "name": self.name(u), "av": self.store.look(u)["av"]})
         for i, u in enumerate(uids):
             await self.to(u, {"t": "mstart", "mode": mode, "mid": mid, "roster": roster, "me": i})
         await self.push_many(uids)
@@ -1049,6 +1129,18 @@ try:
         if not u or not secrets.compare_digest(u["token"], token):
             return JSONResponse({"ok": False}, status_code=403)
         return {"ok": hub.save_stats(uid, body)}
+
+    @app.get("/api/av")
+    async def api_av(h: str = ""):
+        return {"d": hub.store.avatar(h[:6])}
+
+    @app.post("/api/av")
+    async def api_av_set(body: dict = Body(...)):
+        uid = str(body.get("uid") or "")
+        u = hub.store.get(uid) if uid else None
+        if not u or not secrets.compare_digest(u["token"], str(body.get("token") or "")):
+            return JSONResponse({"ok": False}, status_code=403)
+        return {"ok": hub.store.set_avatar(uid, body.get("d"))}
 
     @app.get("/health")
     async def health():
